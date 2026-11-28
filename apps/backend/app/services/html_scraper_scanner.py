@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import os
 import re
@@ -9,7 +10,11 @@ import joblib
 import requests
 from bs4 import BeautifulSoup, UnicodeDammit
 
-from app.ml.html_feature_extractor import extract_html_features_dataframe
+from app.ml.html_feature_extractor import (
+    HTML_V2_SCHEMA,
+    extract_html_features_dataframe,
+    extract_html_v2_dataframe,
+)
 from app.models.schemas import StageResult
 from app.services.base_scanner import BaseScanner
 from app.services.browser_renderer import BrowserRenderResult, render_page
@@ -21,13 +26,14 @@ from app.services.html_policy import (
     resolve_target,
     site_key,
 )
-from app.services.page_fetch import BufferedPageResponse, fetch_page
+from app.services.page_fetch import BufferedPageResponse, PageArtifact, fetch_page
 from app.services.url_heuristic_scanner import (
     BRAND_TERMS,
     FREE_HOSTING_SUFFIXES,
     LEGITIMATE_BRAND_HOSTS,
 )
-from app.utils.url_utils import hostname_matches_allowed
+from app.services.brand_catalog import brands_in_page_text, brands_in_text, fold, is_official_host, tokens
+from app.utils.url_utils import hostname_matches_allowed, parse_url_parts
 
 # ─── Hacker'ın çalmak istediği veri türleri ve bunları yakalayan kalıplar ───
 
@@ -359,6 +365,10 @@ def _scan_iframes(soup: BeautifulSoup, page_url: str) -> list:
     return suspicious
 
 
+# Brand terms that are ordinary words in titles; they count only in a hostname or asset.
+GENERIC_PAGE_WORDS = frozenset({"office", "ledger", "pancake", "visa", "steam", "apple", "amazon", "uphold"})
+
+
 class HtmlScraperScanner(BaseScanner):
     def __init__(
         self,
@@ -378,6 +388,34 @@ class HtmlScraperScanner(BaseScanner):
         self.browser_screenshot_enabled = browser_screenshot_enabled
         self.isolated = isolated
         self.browser_socket_path = browser_socket_path or os.getenv("PHISHCATCH_RENDERER_SOCKET")
+
+    def scan_artifact(self, page: PageArtifact) -> StageResult:
+        """Analyze an already captured page (for example a third-party rendered DOM).
+
+        The page is never fetched again; the same DOM rules and HTML model apply.
+        """
+        if self.isolated:
+            from app.services.worker_process import run_worker
+
+            result = run_worker("html", {
+                "page": page.to_wire(),
+                "model_path": self.model_path,
+                "browser_render_enabled": False,
+                "browser_timeout_ms": self.browser_timeout_ms,
+                "browser_socket_path": None,
+            }, timeout=20)
+            if "error" in result:
+                return StageResult(
+                    scanner=self.name, verdict="unknown", status="failed",
+                    reason="Isolated HTML analysis failed", details={"error": "html_worker_failed"},
+                )
+            return StageResult.model_validate({**result["stage"], "training_features": result["training_features"]})
+        clone = copy.copy(self)
+        clone.browser_render_enabled = False
+        clone._safe_get = lambda url, headers: (
+            BufferedPageResponse(page), page.final_url, list(page.redirect_chain)
+        )
+        return clone.scan(page.final_url)
 
     def scan(self, url: str) -> StageResult:
         try:
@@ -532,6 +570,7 @@ class HtmlScraperScanner(BaseScanner):
                 "html_model": html_model_result,
                 "browser_render": browser_render.as_dict(),
                 "visual_brand_signals": visual_brand_signals,
+                "title_brand_claims": self._title_brand_claims(soup, final_url),
                 "active_threat_categories": active_categories,
                 "input_summary": {
                     k: len(v) for k, v in input_findings.items()
@@ -639,6 +678,20 @@ class HtmlScraperScanner(BaseScanner):
             or script_heavy_without_forms
         )
 
+    def _title_brand_claims(self, soup: BeautifulSoup, final_url: str) -> list[str]:
+        """Brands the title/main heading claims while the host is not theirs.
+
+        An observation, not a score: JavaScript-built kits often show only a title
+        such as "Instagram" on a free hosting subdomain. The aggregator may use it
+        to corroborate a strong URL-model alert; alone it decides nothing.
+        """
+        visual_text = " ".join(tag.get_text(" ", strip=True) for tag in soup.find_all(["title", "h1"], limit=5))
+        words = set(tokens(fold(visual_text)))
+        hits = {brand for brand in BRAND_TERMS - GENERIC_PAGE_WORDS if brand in words} | brands_in_page_text(visual_text)
+        hostname = (urlparse(final_url).hostname or "").lower().strip(".")
+        registrable = parse_url_parts(final_url).registrable_domain
+        return sorted(b for b in hits if not self._is_legitimate_brand_host(hostname, b, registrable))[:5]
+
     def _scan_visual_brand_signals(
         self,
         soup: BeautifulSoup,
@@ -650,9 +703,15 @@ class HtmlScraperScanner(BaseScanner):
         # Brand references in articles, social-login buttons and footer links are
         # not an identity claim. Prefer the page title and primary heading.
         visual_text = " ".join(tag.get_text(" ", strip=True) for tag in soup.find_all(["title", "h1"], limit=5))
-        visual_haystack = visual_text.lower()
-        brand_hits = sorted(brand for brand in BRAND_TERMS if brand in visual_haystack)
+        visual_haystack = fold(visual_text)
+        # Whole words only: "attention" is not AT&T and "Post Office" is not Microsoft.
+        visual_words = set(tokens(visual_haystack))
+        brand_hits = sorted(
+            {brand for brand in BRAND_TERMS - GENERIC_PAGE_WORDS if brand in visual_words}
+            | brands_in_page_text(visual_text)
+        )
         logo_hits = self._brand_asset_hits(soup)
+        registrable = parse_url_parts(final_url).registrable_domain
         if not brand_hits and not logo_hits:
             return []
 
@@ -662,13 +721,17 @@ class HtmlScraperScanner(BaseScanner):
             for category in ("credit_card", "cvv", "banking", "pin_otp", "identity", "crypto")
         )
         auth_context = credential_count > 0 or sensitive_count > 0 or bool(
-            re.search(r"\b(sign in|signin|login|verify|password|wallet|account|security|support)\b", visual_haystack)
+            re.search(
+                r"\b(sign in|signin|login|verify|password|wallet|account|security|support"
+                r"|giris|sifre|parola|oturum|dogrula|hesap|guvenlik|sube|musteri)\b",
+                visual_haystack,
+            )
         )
         is_hosted = self._endswith_any(hostname, FREE_HOSTING_SUFFIXES)
 
         signals: list[dict[str, object]] = []
         suspicious_brands = [
-            brand for brand in brand_hits if not self._is_legitimate_brand_host(hostname, brand)
+            brand for brand in brand_hits if not self._is_legitimate_brand_host(hostname, brand, registrable)
         ]
         if suspicious_brands and auth_context:
             score = 0.45 if credential_count or sensitive_count else 0.32
@@ -684,7 +747,7 @@ class HtmlScraperScanner(BaseScanner):
             )
 
         suspicious_logo_hits = [
-            brand for brand in logo_hits if not self._is_legitimate_brand_host(hostname, brand)
+            brand for brand in logo_hits if not self._is_legitimate_brand_host(hostname, brand, registrable)
         ]
         if suspicious_logo_hits and not signals and (credential_count or sensitive_count):
             signals.append(
@@ -729,12 +792,15 @@ class HtmlScraperScanner(BaseScanner):
                 if value:
                     values.append(str(value).lower())
         haystack = " ".join(values)
-        return sorted(brand for brand in BRAND_TERMS if brand in haystack)
+        words = set(tokens(haystack))
+        return sorted({brand for brand in BRAND_TERMS if brand in words} | brands_in_text(haystack))
 
     @staticmethod
-    def _is_legitimate_brand_host(hostname: str, brand: str) -> bool:
+    def _is_legitimate_brand_host(hostname: str, brand: str, registrable: str = "") -> bool:
         allowed_hosts = LEGITIMATE_BRAND_HOSTS.get(brand, set())
-        return hostname_matches_allowed(hostname, allowed_hosts)
+        return hostname_matches_allowed(hostname, allowed_hosts) or is_official_host(
+            registrable, hostname, brand
+        )
 
     @staticmethod
     def _endswith_any(hostname: str, suffixes: tuple[str, ...]) -> bool:
@@ -760,7 +826,11 @@ class HtmlScraperScanner(BaseScanner):
 
     def _predict_html_model(self, final_url: str, raw_html: str) -> dict[str, object]:
         try:
-            features = extract_html_features_dataframe(url=final_url, raw_html=raw_html, final_url=final_url)
+            # A content-only v2 model needs no URL features; older models keep v1.
+            if getattr(self.model, "feature_schema", None) == HTML_V2_SCHEMA:
+                features = extract_html_v2_dataframe(url=final_url, raw_html=raw_html, final_url=final_url)
+            else:
+                features = extract_html_features_dataframe(url=final_url, raw_html=raw_html, final_url=final_url)
             feature_values = {
                 str(column): float(features.iloc[0][column])
                 for column in features.columns

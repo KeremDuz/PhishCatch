@@ -85,6 +85,17 @@ class Settings(BaseModel):
     google_web_risk_quota_path: str = Field(default_factory=lambda: os.getenv("GOOGLE_WEB_RISK_QUOTA_PATH", str(BACKEND_ROOT / "data" / "web-risk-usage.sqlite3")))
     reputation_free_only: bool = Field(default_factory=lambda: _bool_env("REPUTATION_FREE_ONLY", "1"))
     cloudflare_dns_security_enabled: bool = Field(default_factory=lambda: _bool_env("CLOUDFLARE_DNS_SECURITY_ENABLED", "0"))
+    # Cloudflare URL Scanner renders undecided pages in Cloudflare's browser. The URL leaves
+    # the organisation: Unlisted by default; Public and query-string URLs need explicit opt-in.
+    cloudflare_url_scanner_account_id: str | None = Field(default_factory=lambda: os.getenv("CLOUDFLARE_URL_SCANNER_ACCOUNT_ID") or None)
+    cloudflare_url_scanner_api_token: str | None = Field(default_factory=lambda: os.getenv("CLOUDFLARE_URL_SCANNER_API_TOKEN") or None, repr=False)
+    cloudflare_url_scanner_visibility: str = Field(default_factory=lambda: os.getenv("CLOUDFLARE_URL_SCANNER_VISIBILITY", "Unlisted"))
+    cloudflare_url_scanner_allow_public: bool = Field(default_factory=lambda: _bool_env("CLOUDFLARE_URL_SCANNER_ALLOW_PUBLIC"))
+    cloudflare_url_scanner_allow_query_urls: bool = Field(default_factory=lambda: _bool_env("CLOUDFLARE_URL_SCANNER_ALLOW_QUERY_URLS"))
+    cloudflare_url_scanner_timeout_seconds: int = Field(default_factory=lambda: int(os.getenv("CLOUDFLARE_URL_SCANNER_TIMEOUT_SECONDS", "60")), ge=10, le=120)
+    cloudflare_url_scanner_daily_limit: int = Field(default_factory=lambda: int(os.getenv("CLOUDFLARE_URL_SCANNER_DAILY_LIMIT", "15")), ge=0, le=100000)
+    cloudflare_url_scanner_monthly_limit: int = Field(default_factory=lambda: int(os.getenv("CLOUDFLARE_URL_SCANNER_MONTHLY_LIMIT", "450")), ge=0, le=100000)
+    cloudflare_url_scanner_quota_path: str = Field(default_factory=lambda: os.getenv("CLOUDFLARE_URL_SCANNER_QUOTA_PATH", str(BACKEND_ROOT / "data" / "cloudflare-url-scanner-usage.sqlite3")))
 
     ml_model_path: str = os.getenv("ML_MODEL_PATH", "phishcatch_url_model.pkl")
     ml_scaler_path: str | None = Field(default_factory=lambda: os.getenv("ML_SCALER_PATH") or None)
@@ -106,6 +117,8 @@ class Settings(BaseModel):
     urlhaus_auth_key: str | None = Field(default_factory=lambda: os.getenv("URLHAUS_AUTH_KEY"))
     phishing_feed_path: str = Field(default_factory=lambda: os.getenv("PHISHING_FEED_PATH", str(BACKEND_ROOT / "data" / "phishing-feed.json")))
     phishing_feed_max_age_hours: int = Field(default_factory=lambda: int(os.getenv("PHISHING_FEED_MAX_AGE_HOURS", "26")))
+    # Turkish national warning list (T.C. Siber Güvenlik Başkanlığı / USOM); off until a snapshot path is set.
+    sgb_feed_path: str | None = Field(default_factory=lambda: os.getenv("SGB_FEED_PATH") or None)
 
     training_db_path: str = os.getenv(
         "TRAINING_DB_PATH",

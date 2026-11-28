@@ -3,7 +3,9 @@ from functools import lru_cache
 from app.core.config import settings
 from app.core.pipeline import ScanningPipeline
 from app.core.scan_cache import ScannerResultCache
+from app.services.brand_impersonation_scanner import BrandImpersonationScanner
 from app.services.cloudflare_dns_scanner import CloudflareDnsSecurityScanner
+from app.services.cloudflare_url_scanner import CloudflareUrlScanner
 from app.services.html_scraper_scanner import HtmlScraperScanner
 from app.services.local_phishing_feed import LocalPhishingFeed
 from app.services.ml_model_scanner import MLModelScanner
@@ -15,6 +17,7 @@ from app.services.threat_intel_scanners import (
 )
 from app.services.url_resolver_scanner import UrlResolverScanner
 from app.services.virustotal_scanner import VirusTotalScanner
+from app.services.web_risk_scanner import LookupQuota
 from app.storage import TrainingStore
 
 
@@ -35,7 +38,9 @@ def get_scanning_pipeline() -> ScanningPipeline:
     """
     threat_intel_scanners = [
         LocalPhishingFeed(
-            settings.phishing_feed_path, settings.phishing_feed_max_age_hours
+            settings.phishing_feed_path,
+            settings.phishing_feed_max_age_hours,
+            extra_paths=[settings.sgb_feed_path] if settings.sgb_feed_path else [],
         ),
     ]
     if settings.cloudflare_dns_security_enabled:
@@ -71,6 +76,8 @@ def get_scanning_pipeline() -> ScanningPipeline:
 
     scanners = [
         RdapScanner(),
+        # Brand-in-hostname evidence is independent of the URL model and can corroborate it.
+        BrandImpersonationScanner(),
     ]
 
     # ML Model — hızlı URL lexical sinyal üretir
@@ -86,6 +93,25 @@ def get_scanning_pipeline() -> ScanningPipeline:
             isolated=True,
         )
     )
+
+    # Last resort for undecided URLs: Cloudflare's browser opens the page. It runs
+    # only while the verdict is still unknown and never turns a miss into clean.
+    if settings.cloudflare_url_scanner_account_id and settings.cloudflare_url_scanner_api_token:
+        scanners.append(
+            CloudflareUrlScanner(
+                account_id=settings.cloudflare_url_scanner_account_id,
+                api_token=settings.cloudflare_url_scanner_api_token,
+                visibility=settings.cloudflare_url_scanner_visibility,
+                allow_public=settings.cloudflare_url_scanner_allow_public,
+                allow_query_urls=settings.cloudflare_url_scanner_allow_query_urls,
+                timeout_seconds=settings.cloudflare_url_scanner_timeout_seconds,
+                quota=LookupQuota(
+                    settings.cloudflare_url_scanner_quota_path,
+                    settings.cloudflare_url_scanner_daily_limit,
+                    settings.cloudflare_url_scanner_monthly_limit,
+                ),
+            )
+        )
 
     scan_cache = (
         ScannerResultCache(

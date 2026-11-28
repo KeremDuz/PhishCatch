@@ -16,6 +16,7 @@ EXTERNAL_REPUTATION_SCANNERS = {
     "GoogleWebRisk",
     "VirusTotalScanner",
     "CloudflareDnsSecurity",
+    "CloudflareUrlScanner",
 }
 
 
@@ -170,6 +171,10 @@ class ScanningPipeline:
                         },
                     )
                 )
+                continue
+
+            if scanner.name == "CloudflareUrlScanner":
+                self._run_rendered_scan(scanner, current_url, stages)
                 continue
 
             stage_result = self._scan_with_cache(scanner, current_url)
@@ -466,6 +471,63 @@ class ScanningPipeline:
         if self.scan_cache is not None and cacheable:
             self.scan_cache.set(scanner.name, url, result)
         return result
+
+    def _run_rendered_scan(
+        self, scanner: BaseScanner, url: str, stages: list[StageResult]
+    ) -> None:
+        """Ask a third-party browser to open the page, only while undecided.
+
+        A decided verdict needs no external render (and leaks no URL). The
+        rendered DOM is analysed by our own HTML scanner as a separate
+        ``RenderedHtml`` stage; it can raise the risk, never prove clean.
+        """
+        if self.risk_aggregator.aggregate(stages).final_verdict != "unknown":
+            return
+        scan_rendered = getattr(scanner, "scan_rendered", None)
+        if scan_rendered is None:
+            return
+        try:
+            rendered = scan_rendered(url)
+        except Exception:
+            stages.append(
+                StageResult(
+                    scanner=scanner.name,
+                    verdict="unknown",
+                    status="failed",
+                    reason="Scanner failed",
+                    details={"error": "scanner_failed"},
+                )
+            )
+            return
+        stages.append(rendered.stage)
+        html_scanner = next(
+            (item for item in self.scanners if item.name == "HtmlScraper"), None
+        )
+        scan_artifact = getattr(html_scanner, "scan_artifact", None)
+        if rendered.page is None or scan_artifact is None:
+            return
+        try:
+            html_stage = scan_artifact(rendered.page)
+        except Exception:
+            html_stage = StageResult(
+                scanner="HtmlScraper",
+                verdict="unknown",
+                status="failed",
+                reason="Rendered page analysis failed",
+                details={"error": "scanner_failed"},
+            )
+        stages.append(
+            html_stage.model_copy(
+                update={
+                    "scanner": "RenderedHtml",
+                    "training_features": {},
+                    "details": {
+                        **html_stage.details,
+                        "component_of": scanner.name,
+                    },
+                }
+            )
+        )
 
     def _should_skip_html_scan(self, stages: list[StageResult]) -> bool:
         if not self.skip_html_on_confident_clean:

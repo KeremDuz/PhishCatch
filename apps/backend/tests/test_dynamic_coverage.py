@@ -270,3 +270,46 @@ def test_redirect_limit_failure_remains_bounded_and_round_trips(monkeypatch):
     assert failure.code == "redirect_limit"
     assert len(failure.redirect_chain) == page_fetch.MAX_REDIRECTS
     assert page_fetch.FetchFailure.from_wire(failure.to_wire(), initial).resolved_url == failure.resolved_url
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe>",
+        "<iframe src='https://www.google.com/maps/embed?pb=1'></iframe>",
+        "<iframe src='//player.vimeo.com/video/1'></iframe>",
+    ],
+)
+def test_known_media_embed_without_sensitive_inputs_is_not_a_coverage_gap(monkeypatch, frame: str):
+    _, dom = analyze(
+        monkeypatch,
+        f"<html><title>Welcome</title><p>{'An ordinary introduction. ' * 20}</p>{frame}</html>",
+    )
+    assert dom.details["dynamic_analysis"]["coverage_reasons"] == []
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        "<iframe src='https://docs.google.com/forms/d/e/x/viewform'></iframe>",
+        "<iframe src='https://sites.google.com/view/login'></iframe>",
+        "<iframe src='https://www.youtube.com.evil.example/embed/x'></iframe>",
+        "<iframe src='http://www.youtube.com/embed/x'></iframe>",
+        "<iframe src='https://www.google.com/accounts/login'></iframe>",
+    ],
+)
+def test_form_hosts_lookalikes_and_other_paths_still_need_review(monkeypatch, frame: str):
+    _, dom = analyze(
+        monkeypatch,
+        f"<html><title>Welcome</title><p>{'An ordinary introduction. ' * 20}</p>{frame}</html>",
+    )
+    assert dom.details["dynamic_analysis"]["coverage_reasons"] == ["embedded_frame_content_uninspected"]
+
+
+def test_known_embed_next_to_a_password_form_still_needs_review(monkeypatch):
+    _, dom = analyze(
+        monkeypatch,
+        "<html><title>Login</title><form action='/login'><input type='password'></form>"
+        "<iframe src='https://www.youtube.com/embed/x'></iframe></html>",
+    )
+    assert "embedded_frame_content_uninspected" in dom.details["dynamic_analysis"]["coverage_reasons"]

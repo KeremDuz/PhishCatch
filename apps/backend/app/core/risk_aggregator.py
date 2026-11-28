@@ -39,14 +39,23 @@ class RiskAggregator:
     MALICIOUS_THRESHOLD = 0.6
     UNKNOWN_THRESHOLD = 0.35
     HTML_SIGNAL_THRESHOLD = 0.3
-    POLICY_VERSION = "phishcatch-risk-v2"
+    POLICY_VERSION = "phishcatch-risk-v6"
+    # Lexical URL models see only the address string. Long legitimate share IDs
+    # (cloud drives, forms) and short lookalike domains fool them in opposite
+    # directions, so they may raise an alert but not decide phishing alone.
+    URL_MODEL_SCANNERS = frozenset({"MLModelScanner", "RedirectUrlModel"})
+    UNCORROBORATED_RISK_CAP = 0.59
+    STRONG_URL_PROBABILITY = 0.9
     THREAT_INTEL_SCANNERS = {
         "LocalPhishingFeed",
         "URLhausScanner",
         "GoogleSafeBrowsing",
         "GoogleWebRisk",
         "VirusTotalScanner",
+        "CloudflareUrlScanner",
     }
+    # The static fetch and a third-party browser render of the same page.
+    HTML_SCANNERS = frozenset({"HtmlScraper", "RenderedHtml"})
 
     def aggregate(self, stages: list[StageResult]) -> RiskDecision:
         positive: list[RiskEvidence] = []
@@ -58,10 +67,58 @@ class RiskAggregator:
                 positive.append(stage_positive)
             if stage_negative:
                 negative.append(stage_negative)
+        # Two views of one page are not independent votes: keep the stronger.
+        html_positive = [item for item in positive if item.scanner in self.HTML_SCANNERS]
+        if len(html_positive) > 1:
+            strongest = max(html_positive, key=lambda item: item.score)
+            positive = [
+                item for item in positive
+                if item.scanner not in self.HTML_SCANNERS or item is strongest
+            ]
 
         positive_risk = self._noisy_or(evidence.score for evidence in positive)
         negative_offset = self._negative_offset(positive, negative)
         risk_score = self._clamp(positive_risk - negative_offset)
+        url_model_uncorroborated = (
+            risk_score >= self.MALICIOUS_THRESHOLD
+            and bool(positive)
+            and all(evidence.scanner in self.URL_MODEL_SCANNERS for evidence in positive)
+        )
+        # A weak page observation that carries no score of its own can still confirm
+        # a strong URL-model alert: the fetched page claims a brand that does not
+        # own the host. It decides nothing alone.
+        url_model_corroborated_by = (
+            self._weak_page_corroboration(stages) if url_model_uncorroborated else []
+        )
+        if url_model_corroborated_by and max(
+            (
+                stage.malicious_probability or 0.0
+                for stage in stages
+                if stage.scanner in self.URL_MODEL_SCANNERS and stage.status == "completed"
+            ),
+            default=0.0,
+        ) >= self.STRONG_URL_PROBABILITY:
+            url_model_uncorroborated = False
+        else:
+            url_model_corroborated_by = []
+        # The same rule for the HTML model: a model score with no DOM rule evidence
+        # (an ordinary login form looks like a phishing kit to it) cannot decide alone.
+        html_model_only = {
+            stage.scanner
+            for stage in stages
+            if stage.scanner in self.HTML_SCANNERS
+            and float(stage.details.get("rule_threat_score") or 0.0) < self.HTML_SIGNAL_THRESHOLD
+            and not (stage.details.get("rule_context") or {}).get("strong_signal")
+        }
+        html_model_uncorroborated = (
+            risk_score >= self.MALICIOUS_THRESHOLD
+            and bool(positive)
+            and bool(html_model_only)
+            and all(evidence.scanner in html_model_only for evidence in positive)
+        )
+        if url_model_uncorroborated or html_model_uncorroborated:
+            # Keep the alert visible as "unknown"; never turn it into "clean".
+            risk_score = min(risk_score, self.UNCORROBORATED_RISK_CAP)
 
         unresolved_alerts = [
             stage.scanner
@@ -122,6 +179,9 @@ class RiskAggregator:
             signals={
                 "policy_version": self.POLICY_VERSION,
                 "unresolved_local_alerts": unresolved_alerts,
+                "url_model_uncorroborated": url_model_uncorroborated,
+                "html_model_uncorroborated": html_model_uncorroborated,
+                "url_model_corroborated_by": url_model_corroborated_by,
                 "malicious_threshold": self.MALICIOUS_THRESHOLD,
                 "unknown_threshold": self.UNKNOWN_THRESHOLD,
                 "probability_source": probability_stage.scanner
@@ -141,6 +201,21 @@ class RiskAggregator:
                 ],
             },
         )
+
+    @staticmethod
+    def _weak_page_corroboration(stages: list[StageResult]) -> list[str]:
+        pages = [
+            s for s in stages
+            if s.scanner in {"HtmlScraper", "RenderedHtml"} and s.status == "completed"
+        ]
+        if not pages:
+            return []
+        reasons = []
+        if any(page.details.get("title_brand_claims") for page in pages):
+            reasons.append("title_brand_claim")
+        # A login or payment form alone is not used: ordinary sites have them too
+        # (a legitimate community login page with a 0.96 URL score was flagged).
+        return reasons
 
     def _score_stage(
         self, stage: StageResult
@@ -164,7 +239,7 @@ class RiskAggregator:
         if stage.scanner in {"MLModelScanner", "RedirectUrlModel"}:
             return self._score_ml(stage, reason)
 
-        if stage.scanner == "HtmlScraper":
+        if stage.scanner in self.HTML_SCANNERS:
             return self._score_html(stage, reason)
 
         if stage.verdict == "malicious":
