@@ -38,7 +38,15 @@ from app.ml.incremental_model import IncrementalBinaryClassifier
 from app.ml.feature_extractor import URL_FEATURE_COLUMNS
 from app.ml.html_feature_extractor import HTML_MODEL_FEATURE_COLUMNS
 from app.ml.evaluation import grouped_temporal_indices, identity_digest, wilson_upper
-from scripts.export_training_datasets import HTML_OUTPUT_NAME, URL_OUTPUT_NAME, export_training_datasets
+from scripts.export_training_datasets import (
+    FEATURE_SCHEMAS,
+    HTML_OUTPUT_NAME,
+    URL_OUTPUT_NAME,
+    export_training_datasets,
+    feature_columns,
+)
+from app.ml.html_feature_extractor import HTML_V2_SCHEMA
+from app.ml.url_features_v2 import FEATURE_SCHEMA as URL_V2_SCHEMA
 from train_html_model import build_model as build_html_model
 from train_html_model import build_sample_weights
 
@@ -73,7 +81,11 @@ def main() -> int:
             db_path=args.db_path,
             output_dir=args.dataset_dir,
             include_unapproved=args.include_unapproved,
+            feature_schema=args.feature_schema,
         )
+    url_columns, html_columns = feature_columns(args.feature_schema)
+    url_schema = URL_V2_SCHEMA if args.feature_schema == "v2" else "url_lexical_v1"
+    html_schema = HTML_V2_SCHEMA if args.feature_schema == "v2" else "html_mendeley_v1"
 
     args.model_dir.mkdir(parents=True, exist_ok=True)
     args.registry_path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,8 +93,9 @@ def main() -> int:
     url_result = train_candidate(
         name="url",
         dataset_path=args.dataset_dir / URL_OUTPUT_NAME,
-        feature_columns=URL_FEATURE_COLUMNS,
-        build_model=lambda: build_url_model(args, URL_FEATURE_COLUMNS),
+        feature_columns=url_columns,
+        feature_schema=url_schema,
+        build_model=lambda: build_url_model(args, url_columns),
         model_path=url_path,
         min_samples=args.min_samples,
         test_size=args.test_size,
@@ -93,8 +106,9 @@ def main() -> int:
     html_result = train_candidate(
         name="html",
         dataset_path=args.dataset_dir / HTML_OUTPUT_NAME,
-        feature_columns=HTML_MODEL_FEATURE_COLUMNS,
-        build_model=lambda: build_html_candidate_model(args, HTML_MODEL_FEATURE_COLUMNS),
+        feature_columns=html_columns,
+        feature_schema=html_schema,
+        build_model=lambda: build_html_candidate_model(args, html_columns),
         model_path=html_path,
         min_samples=args.min_samples,
         test_size=args.test_size,
@@ -136,6 +150,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--registry-path", type=Path, default=DEFAULT_REGISTRY_PATH)
     parser.add_argument("--export-first", action="store_true", help="Run export_training_datasets.py before training.")
     parser.add_argument("--include-unapproved", action="store_true", help="Include unapproved samples when --export-first is used.")
+    parser.add_argument(
+        "--feature-schema",
+        choices=FEATURE_SCHEMAS,
+        default="v1",
+        help="v2 matches the url_lexical_v2/html_content_v2 models; keep v1 while v1 models are deployed.",
+    )
     parser.add_argument("--min-samples", type=int, default=20)
     parser.add_argument("--test-size", type=float, default=0.2)
     parser.add_argument("--threshold", type=float, default=0.5)
@@ -209,6 +229,7 @@ def train_candidate(
     feature_columns: list[str],
     build_model,
     model_path: Path,
+    feature_schema: str = "url_lexical_v1",
     min_samples: int,
     test_size: float,
     threshold: float,
@@ -262,6 +283,8 @@ def train_candidate(
     # The persisted candidate is exactly the evaluated model. Never refit it on
     # its holdout and then attach metrics from a different estimator.
     final_model = model
+    # Scanners pick the feature extractor from this tag, never from a column-count guess.
+    final_model.feature_schema = feature_schema
     model_path.parent.mkdir(parents=True, exist_ok=True)
     validate_training_file(model_path, new_candidate=True)
     # Exclusive creation never follows or truncates a concurrently introduced
@@ -286,6 +309,7 @@ def train_candidate(
         "dataset_path": str(dataset_path),
         "model_path": str(model_path),
         "feature_count": len(feature_columns),
+        "feature_schema": feature_schema,
         "row_count": int(len(dataframe)),
         "label_counts": dict(label_counts),
         "class_weights": class_weights,

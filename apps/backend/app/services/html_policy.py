@@ -115,14 +115,125 @@ def dynamic_coverage_reasons(
         reasons.append("sensitive_javascript_flow_uninspected")
     # Both same-origin and unrelated frames can contain a login form. Never
     # visit their URLs here: the bounded fetcher analyzed only the outer page.
+    # A known media/map/consent widget on a page without sensitive inputs is not
+    # a coverage gap; with sensitive inputs every frame still needs review.
     if any(
         frame.get("srcdoc")
-        or str(frame.get("src") or "").strip().lower()
-        not in {"", "about:blank"}
+        or (
+            str(frame.get("src") or "").strip().lower() not in {"", "about:blank"}
+            and (sensitive or not is_known_embed(str(frame.get("src"))))
+        )
         for frame in soup.find_all("iframe")
     ):
         reasons.append("embedded_frame_content_uninspected")
+    # A human-verification interstitial hides the real page from the scanner.
+    # Phishing kits put one in front of the kit to stop crawlers, so the page
+    # behind it was not inspected; this is a coverage gap, never clean evidence.
+    if is_human_verification_page(soup):
+        reasons.append("human_verification_challenge")
     return reasons
+
+
+CHALLENGE_PHRASES = (
+    "just a moment",
+    "verify you are human",
+    "verify you're human",
+    "verify that you are human",
+    "are you a robot",
+    "are you human",
+    "checking your browser",
+    "checking if the site connection is secure",
+    "attention required",
+    "human verification",
+    "security check",
+    "ddos protection by",
+    "insan oldugunuzu dogrulayin",
+    "robot olmadiginizi dogrulayin",
+    "guvenlik kontrolu",
+    "tarayiciniz kontrol ediliyor",
+)
+CHALLENGE_WIDGETS = (
+    ".cf-turnstile",
+    "#challenge-form",
+    "#challenge-stage",
+    ".g-recaptcha",
+    ".h-captcha",
+    "iframe[src*='challenges.cloudflare.com']",
+    "script[src*='challenges.cloudflare.com']",
+    "iframe[src*='hcaptcha.com']",
+    "iframe[src*='/recaptcha/']",
+)
+# A real page around a CAPTCHA (login, contact form) carries far more text.
+CHALLENGE_MAX_TEXT = 400
+
+
+def _fold_text(value: str) -> str:
+    table = str.maketrans("ıİşŞğĞüÜöÖçÇ’", "iissgguuoocc'")
+    return " ".join(value.translate(table).lower().split())
+
+
+def is_human_verification_page(soup: BeautifulSoup) -> bool:
+    headline = " ".join(
+        element.get_text(" ", strip=True)
+        for element in soup.find_all(["title", "h1", "h2"])[:4]
+    )
+    if any(phrase in _fold_text(headline) for phrase in CHALLENGE_PHRASES):
+        return True
+    if not any(soup.select_one(selector) for selector in CHALLENGE_WIDGETS):
+        return False
+    body = soup.body or soup
+    # Read text without mutating the caller's document.
+    text = _fold_text(
+        " ".join(
+            piece
+            for piece in body.find_all(string=True)
+            if piece.parent is not None
+            and piece.parent.name not in {"script", "style", "noscript", "template"}
+        )
+    )
+    other_inputs = [
+        field
+        for field in soup.find_all(["input", "textarea", "select"])
+        if str(field.get("type") or "").lower() not in {"hidden", "submit", "button", "checkbox"}
+    ]
+    return len(text) <= CHALLENGE_MAX_TEXT and not other_inputs
+
+
+# Exact hosts (and path prefixes) of widely used embed providers. Generic hosting,
+# document and form services (sites.google.com, docs.google.com, forms) are excluded
+# on purpose: they can carry a credential form.
+KNOWN_EMBED_SOURCES: dict[str, tuple[str, ...]] = {
+    "www.youtube.com": ("/embed/",),
+    "youtube.com": ("/embed/",),
+    "www.youtube-nocookie.com": ("/embed/",),
+    "player.vimeo.com": ("/video/",),
+    "www.google.com": ("/maps/", "/recaptcha/"),
+    "maps.google.com": ("/",),
+    "www.recaptcha.net": ("/recaptcha/",),
+    "www.googletagmanager.com": ("/ns.html",),
+    "td.doubleclick.net": ("/",),
+    "bid.g.doubleclick.net": ("/",),
+    "newassets.hcaptcha.com": ("/",),
+    "challenges.cloudflare.com": ("/",),
+    "open.spotify.com": ("/embed",),
+    "w.soundcloud.com": ("/player",),
+    "platform.twitter.com": ("/embed/", "/widgets/"),
+    "syndication.twitter.com": ("/",),
+    "www.facebook.com": ("/plugins/",),
+    "player.twitch.tv": ("/",),
+    "www.instagram.com": ("/p/",),
+}
+
+
+def is_known_embed(src: str) -> bool:
+    value = src.strip()
+    if value.startswith("//"):
+        value = "https:" + value
+    parts = urlsplit(value)
+    if parts.scheme.lower() != "https" or parts.username or parts.password or parts.port:
+        return False
+    prefixes = KNOWN_EMBED_SOURCES.get((parts.hostname or "").lower())
+    return bool(prefixes) and any(parts.path.startswith(prefix) for prefix in prefixes)
 
 
 def assess_dom(

@@ -1,4 +1,4 @@
-"""Bounded PhishTank download/import; atomically replace private hash snapshot."""
+"""Bounded PhishTank / CERT Polska / SGB download; atomically replace a private hash snapshot."""
 
 from __future__ import annotations
 
@@ -9,20 +9,23 @@ import json
 import os
 import re
 import sys
+import ipaddress
 import tempfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.ml.url_features_v2 import HOSTING_PLATFORMS, SHORTENERS
 from app.services.local_phishing_feed import (
     MAX_FEED_ENTRIES,
     LocalPhishingFeed,
+    text_digest,
     url_digest,
 )
 
@@ -30,6 +33,18 @@ MAX_COMPRESSED = 16 * 1024**2
 MAX_DECODED = 64 * 1024**2
 CDN_SOURCE = "https://cdn.phishtank.com/datadumps/verified_online.json.bz2"
 CERTPL_SOURCE = "https://hole.cert.pl/domains/v2/domains.txt"
+# T.C. Siber Güvenlik Başkanlığı (formerly USOM) public threat API, no key.
+SGB_SOURCE = "https://siberguvenlik.gov.tr/api/address/index"
+SGB_PAGE_SIZE = 9999
+SGB_MAX_PAGES = 30
+SGB_MAX_PAGE_BYTES = 4 * 1024**2
+# Phishing, banking phishing and malware hosting/C2. "CA" (port scans, brute
+# force) describes attacking IPs, not hostile web pages.
+SGB_CATEGORIES = frozenset({"PH", "BP", "MD", "MI", "MU", "MC"})
+# A listed shared root would flag every user of that service; subdomains of a
+# platform (one tenant) stay usable.
+SHARED_ROOTS = HOSTING_PLATFORMS | SHORTENERS
+_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 def is_feed_cdn_url(url: str) -> bool:
@@ -120,6 +135,110 @@ def download_certpl(etag: str | None = None) -> tuple[bytes | None, str | None]:
         raise
 
 
+def normalize_domain(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    domain = value.strip().lower().rstrip(".")
+    if domain.startswith("www."):
+        domain = domain[4:]
+    try:
+        domain = domain.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    if (
+        len(domain) > 253
+        or "." not in domain
+        or not all(_LABEL.fullmatch(label) for label in domain.split("."))
+    ):
+        return None
+    return domain
+
+
+def decode_sgb(rows: list[object], fetched_at: datetime | None = None) -> dict[str, object]:
+    """Domain and IP hashes from SGB address rows; malformed rows are skipped."""
+    domains: set[str] = set()
+    ips: set[str] = set()
+    skipped = {"category": 0, "invalid": 0, "shared_root": 0}
+    for row in rows:
+        if not isinstance(row, dict):
+            skipped["invalid"] += 1
+            continue
+        if row.get("desc") not in SGB_CATEGORIES:
+            skipped["category"] += 1
+            continue
+        kind = row.get("type")
+        value = row.get("url")
+        if kind in {"ip", "ip6"}:
+            try:
+                ips.add(text_digest(ipaddress.ip_address(str(value).strip()).compressed))
+            except ValueError:
+                skipped["invalid"] += 1
+            continue
+        if kind == "url" and isinstance(value, str):
+            # A listed URL is scoped to its host: SGB lists phishing hosts, and
+            # exact path matching would miss the next campaign link.
+            value = urlsplit("//" + value.strip().split("://", 1)[-1]).hostname
+        domain = normalize_domain(value) if kind in {"domain", "url"} else None
+        if domain is None:
+            skipped["invalid"] += 1
+        elif domain in SHARED_ROOTS:
+            skipped["shared_root"] += 1
+        else:
+            domains.add(text_digest(domain))
+        if len(domains) + len(ips) > MAX_FEED_ENTRIES:
+            raise ValueError("entry_limit")
+    if not domains and not ips:
+        raise ValueError("empty_feed")
+    return {
+        "schema": "phishcatch-feed-1",
+        "source": "sgb",
+        "fetched_at": (fetched_at or datetime.now(UTC)).isoformat(),
+        "domain_sha256": sorted(domains),
+        "ip_sha256": sorted(ips),
+        "skipped": skipped,
+    }
+
+
+def download_sgb(max_age_days: int) -> list[object]:
+    """Every row listed in the last ``max_age_days`` days.
+
+    Old entries are left out on purpose: expired phishing domains are often
+    re-registered by unrelated owners.
+    """
+    since = (datetime.now(UTC) - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
+    opener = build_opener(ProxyHandler({}), NoRedirectHandler())
+    rows: list[object] = []
+    page = 1
+    while True:
+        query = urlencode({"date_gte": since, "per-page": SGB_PAGE_SIZE, "page": page})
+        request = Request(
+            f"{SGB_SOURCE}?{query}",
+            headers={
+                "User-Agent": "PhishCatch/0.2 (+https://github.com/KeremDuz/PhishCatch)",
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+            },
+        )
+        with opener.open(request, timeout=30) as response:
+            raw = response.read(SGB_MAX_PAGE_BYTES + 1)
+        if len(raw) > SGB_MAX_PAGE_BYTES:
+            raise ValueError("page_limit")
+        body = json.loads(raw)
+        models = body.get("models") if isinstance(body, dict) else None
+        page_count = body.get("pageCount") if isinstance(body, dict) else None
+        if not isinstance(models, list) or not isinstance(page_count, int):
+            raise ValueError("unexpected_response")
+        rows.extend(models)
+        if len(rows) > MAX_FEED_ENTRIES:
+            raise ValueError("entry_limit")
+        # The API reports a zero-based current page and a total page count.
+        if not models or page >= page_count:
+            return rows
+        page += 1
+        if page > SGB_MAX_PAGES:
+            raise ValueError("page_count_limit")
+
+
 def decode_feed(raw: bytes) -> dict[str, object]:
     if len(raw) > MAX_COMPRESSED:
         raise ValueError("compressed_limit")
@@ -208,7 +327,13 @@ def main() -> int:
     source.add_argument("--input", type=Path)
     parser.add_argument("--app-key-file", type=Path)
     parser.add_argument(
-        "--provider", choices=("phishtank", "certpl"), default="phishtank"
+        "--provider", choices=("phishtank", "certpl", "sgb"), default="phishtank"
+    )
+    parser.add_argument(
+        "--max-age-days",
+        type=int,
+        default=365,
+        help="SGB only: keep entries listed in the last N days (1-730).",
     )
     parser.add_argument(
         "--output", type=Path, default=PROJECT_ROOT / "data" / "phishing-feed.json"
@@ -217,6 +342,21 @@ def main() -> int:
     try:
         previous = None
         etag = None
+        if args.provider == "sgb":
+            if not 1 <= args.max_age_days <= 730:
+                raise ValueError("invalid_max_age_days")
+            if args.input:
+                rows = json.loads(args.input.read_text(encoding="utf-8"))
+                rows = rows.get("models", []) if isinstance(rows, dict) else rows
+            else:
+                rows = download_sgb(args.max_age_days)
+            snapshot = decode_sgb(rows)
+            write_snapshot(snapshot, args.output)
+            print(
+                f"Warning snapshot updated (sgb): {len(snapshot['domain_sha256'])} domains, "
+                f"{len(snapshot['ip_sha256'])} IPs"
+            )
+            return 0
         if args.input:
             with args.input.open("rb") as stream:
                 raw = stream.read(MAX_COMPRESSED + 1)

@@ -174,7 +174,15 @@ def test_original_redirector_url_model_evidence_is_preserved(monkeypatch):
         [Lexical(StageResult(scanner="MLModelScanner", verdict="unknown"))],
         redirect_resolver=resolver,
     ).run("https://initial.example/")
-    assert result.final_verdict == "malicious"
+    # URL-model evidence alone stays an unresolved alert (policy v3), not clean.
+    assert result.final_verdict == "unknown"
+    assert result.signals["url_model_uncorroborated"] is True
+    assert (
+        next(
+            stage for stage in result.stages if stage.scanner == "RedirectUrlModel"
+        ).malicious_probability
+        == 0.99
+    )
     assert next(
         stage for stage in result.stages if stage.scanner == "MLModelScanner"
     ).training_features == {"feature_url": "https://destination.example/"}
