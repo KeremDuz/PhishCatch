@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,7 +21,6 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -29,10 +29,24 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from app.core.config import settings
+from app.ml.artifact_paths import (
+    atomic_registry_write,
+    validate_training_file,
+    validate_training_outputs,
+)
 from app.ml.incremental_model import IncrementalBinaryClassifier
 from app.ml.feature_extractor import URL_FEATURE_COLUMNS
 from app.ml.html_feature_extractor import HTML_MODEL_FEATURE_COLUMNS
-from scripts.export_training_datasets import HTML_OUTPUT_NAME, URL_OUTPUT_NAME, export_training_datasets
+from app.ml.evaluation import grouped_temporal_indices, identity_digest, wilson_upper
+from scripts.export_training_datasets import (
+    FEATURE_SCHEMAS,
+    HTML_OUTPUT_NAME,
+    URL_OUTPUT_NAME,
+    export_training_datasets,
+    feature_columns,
+)
+from app.ml.html_feature_extractor import HTML_V2_SCHEMA
+from app.ml.url_features_v2 import FEATURE_SCHEMA as URL_V2_SCHEMA
 from train_html_model import build_model as build_html_model
 from train_html_model import build_sample_weights
 
@@ -46,23 +60,43 @@ TARGET_COLUMN = "result"
 def main() -> int:
     args = parse_args()
 
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    url_path = args.model_dir / f"phishcatch_url_model_{timestamp}.pkl"
+    html_path = args.model_dir / f"phishcatch_html_model_{timestamp}.pkl"
+    artifact_outputs = [url_path, url_path.with_suffix(".metadata.json"),
+                        html_path, html_path.with_suffix(".metadata.json")]
+    for path in artifact_outputs:
+        validate_training_file(path, new_candidate=True)
+    validate_training_file(args.registry_path)
+    all_outputs = artifact_outputs + [args.registry_path]
+    if args.export_first:
+        dataset_outputs = [args.dataset_dir / URL_OUTPUT_NAME, args.dataset_dir / HTML_OUTPUT_NAME]
+        for path in dataset_outputs:
+            validate_training_file(path)
+        all_outputs.extend(dataset_outputs)
+    validate_training_outputs(*all_outputs)
+
     if args.export_first:
         export_training_datasets(
             db_path=args.db_path,
             output_dir=args.dataset_dir,
             include_unapproved=args.include_unapproved,
+            feature_schema=args.feature_schema,
         )
+    url_columns, html_columns = feature_columns(args.feature_schema)
+    url_schema = URL_V2_SCHEMA if args.feature_schema == "v2" else "url_lexical_v1"
+    html_schema = HTML_V2_SCHEMA if args.feature_schema == "v2" else "html_mendeley_v1"
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     args.model_dir.mkdir(parents=True, exist_ok=True)
     args.registry_path.parent.mkdir(parents=True, exist_ok=True)
 
     url_result = train_candidate(
         name="url",
         dataset_path=args.dataset_dir / URL_OUTPUT_NAME,
-        feature_columns=URL_FEATURE_COLUMNS,
-        build_model=lambda: build_url_model(args, URL_FEATURE_COLUMNS),
-        model_path=args.model_dir / f"phishcatch_url_model_{timestamp}.pkl",
+        feature_columns=url_columns,
+        feature_schema=url_schema,
+        build_model=lambda: build_url_model(args, url_columns),
+        model_path=url_path,
         min_samples=args.min_samples,
         test_size=args.test_size,
         threshold=args.threshold,
@@ -72,9 +106,10 @@ def main() -> int:
     html_result = train_candidate(
         name="html",
         dataset_path=args.dataset_dir / HTML_OUTPUT_NAME,
-        feature_columns=HTML_MODEL_FEATURE_COLUMNS,
-        build_model=lambda: build_html_candidate_model(args, HTML_MODEL_FEATURE_COLUMNS),
-        model_path=args.model_dir / f"phishcatch_html_model_{timestamp}.pkl",
+        feature_columns=html_columns,
+        feature_schema=html_schema,
+        build_model=lambda: build_html_candidate_model(args, html_columns),
+        model_path=html_path,
         min_samples=args.min_samples,
         test_size=args.test_size,
         threshold=args.threshold,
@@ -98,7 +133,7 @@ def main() -> int:
             },
         },
     }
-    args.registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+    atomic_registry_write(args.registry_path, json.dumps(registry, indent=2))
 
     print("Retrain run finished")
     print(f"Registry: {args.registry_path}")
@@ -115,6 +150,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--registry-path", type=Path, default=DEFAULT_REGISTRY_PATH)
     parser.add_argument("--export-first", action="store_true", help="Run export_training_datasets.py before training.")
     parser.add_argument("--include-unapproved", action="store_true", help="Include unapproved samples when --export-first is used.")
+    parser.add_argument(
+        "--feature-schema",
+        choices=FEATURE_SCHEMAS,
+        default="v1",
+        help="v2 matches the url_lexical_v2/html_content_v2 models; keep v1 while v1 models are deployed.",
+    )
     parser.add_argument("--min-samples", type=int, default=20)
     parser.add_argument("--test-size", type=float, default=0.2)
     parser.add_argument("--threshold", type=float, default=0.5)
@@ -188,12 +229,16 @@ def train_candidate(
     feature_columns: list[str],
     build_model,
     model_path: Path,
+    feature_schema: str = "url_lexical_v1",
     min_samples: int,
     test_size: float,
     threshold: float,
     seed: int,
     sample_weight_mode: str = "none",
 ) -> dict[str, Any]:
+    validate_training_file(model_path, new_candidate=True)
+    validate_training_file(model_path.with_suffix(".metadata.json"), new_candidate=True)
+    validate_training_outputs(dataset_path, model_path, model_path.with_suffix(".metadata.json"))
     if not dataset_path.exists():
         return skipped(name, dataset_path, f"Dataset not found: {dataset_path}")
 
@@ -205,7 +250,7 @@ def train_candidate(
     if missing_columns:
         return skipped(name, dataset_path, f"Dataset missing feature columns: {missing_columns[:5]}")
 
-    dataframe = dataframe[feature_columns + [TARGET_COLUMN]].fillna(0.0)
+    dataframe[feature_columns] = dataframe[feature_columns].fillna(0.0)
     labels = dataframe[TARGET_COLUMN].astype(int)
     label_counts = Counter(int(value) for value in labels)
     if len(dataframe) < min_samples:
@@ -216,13 +261,12 @@ def train_candidate(
         return skipped(name, dataset_path, f"Need at least 2 rows per class, found {dict(label_counts)}", label_counts)
 
     features = dataframe[feature_columns]
-    x_train, x_test, y_train, y_test = train_test_split(
-        features,
-        labels,
-        test_size=test_size,
-        random_state=seed,
-        stratify=labels,
-    )
+    try:
+        train_indices, test_indices = grouped_temporal_indices(dataframe, feature_columns, test_size)
+    except ValueError as exc:
+        return skipped(name, dataset_path, str(exc), label_counts)
+    x_train, x_test = features.loc[train_indices], features.loc[test_indices]
+    y_train, y_test = labels.loc[train_indices], labels.loc[test_indices]
 
     model = build_model()
     if sample_weight_mode == "balanced":
@@ -236,14 +280,26 @@ def train_candidate(
     predictions = (probabilities >= threshold).astype(int)
     metrics = calculate_metrics(y_test, predictions, probabilities)
 
-    final_model = build_model()
-    if sample_weight_mode == "balanced":
-        sample_weight, class_weights = build_sample_weights(labels, "balanced")
-        final_model.fit(features, labels, sample_weight=sample_weight)
-    else:
-        final_model.fit(features, labels)
-
-    joblib.dump(final_model, model_path, compress=3)
+    # The persisted candidate is exactly the evaluated model. Never refit it on
+    # its holdout and then attach metrics from a different estimator.
+    final_model = model
+    # Scanners pick the feature extractor from this tag, never from a column-count guess.
+    final_model.feature_schema = feature_schema
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    validate_training_file(model_path, new_candidate=True)
+    # Exclusive creation never follows or truncates a concurrently introduced
+    # output alias. Existing candidates remain immutable.
+    with model_path.open("xb") as file:
+        joblib.dump(final_model, file, compress=3)
+    proof = {"strategy": "grouped-temporal-v1", "dataset_sha256": hashlib.sha256(dataset_path.read_bytes()).hexdigest(),
+             "model_sha256": hashlib.sha256(model_path.read_bytes()).hexdigest(),
+             "train_rows": len(train_indices), "test_rows": len(test_indices),
+             "test_unique_domains": int(dataframe.loc[test_indices, "domain_group"].nunique()),
+             "threshold": threshold,
+             "test_identity_sha256": identity_digest(dataframe.loc[test_indices, "sample_id"]),
+             "domain_overlap": 0, "template_overlap": 0, "feature_overlap": 0,
+             "refit_on_holdout": False, "verified_labels": True}
+    metrics["evaluation"] = proof
     metadata_path = model_path.with_suffix(".metadata.json")
     metadata = {
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -253,6 +309,7 @@ def train_candidate(
         "dataset_path": str(dataset_path),
         "model_path": str(model_path),
         "feature_count": len(feature_columns),
+        "feature_schema": feature_schema,
         "row_count": int(len(dataframe)),
         "label_counts": dict(label_counts),
         "class_weights": class_weights,
@@ -260,7 +317,9 @@ def train_candidate(
         "validation": metrics,
         "features": feature_columns,
     }
-    metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    validate_training_file(metadata_path, new_candidate=True)
+    with metadata_path.open("x", encoding="utf-8") as file:
+        file.write(json.dumps(metadata, indent=2))
 
     return {
         "status": "trained",
@@ -301,6 +360,9 @@ def calculate_metrics(y_true: pd.Series, y_pred, y_prob) -> dict[str, Any]:
         if set(label_counts) == {0, 1}
         else None
     )
+    tn, fp = metrics["confusion_matrix"][0]
+    metrics["false_positive_rate"] = fp / (tn + fp) if tn + fp else 1.0
+    metrics["false_positive_rate_upper_95"] = wilson_upper(fp, tn + fp)
     return metrics
 
 

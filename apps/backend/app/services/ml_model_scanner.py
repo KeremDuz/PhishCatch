@@ -13,6 +13,8 @@ from app.ml.feature_extractor import (
     extract_48_features_dataframe,
     extract_legacy_features_dataframe,
 )
+from app.ml.url_features_v2 import FEATURE_SCHEMA as URL_V2_SCHEMA
+from app.ml.url_features_v2 import URL_V2_FEATURE_COLUMNS, extract_url_v2_dataframe
 from app.models.schemas import StageResult
 from app.services.base_scanner import BaseScanner
 
@@ -137,6 +139,10 @@ class MLModelScanner(BaseScanner):
 
     def _feature_frame_for_names(self, url: str, feature_names: list[str]) -> pd.DataFrame:
         feature_set = set(feature_names)
+        if getattr(self.model, "feature_schema", None) == URL_V2_SCHEMA or feature_set <= set(
+            URL_V2_FEATURE_COLUMNS
+        ) and not feature_set <= set(FEATURE_COLUMNS):
+            return extract_url_v2_dataframe(url).reindex(columns=feature_names)
         modern_frame = extract_features_dataframe(url)
         if feature_set.issubset(modern_frame.columns):
             return modern_frame.reindex(columns=feature_names)
@@ -155,6 +161,8 @@ class MLModelScanner(BaseScanner):
     @staticmethod
     def _feature_schema_name(feature_frame: pd.DataFrame) -> str:
         columns = list(feature_frame.columns)
+        if columns == URL_V2_FEATURE_COLUMNS:
+            return URL_V2_SCHEMA
         if columns == FEATURE_COLUMNS:
             return "url_lexical_v1"
         if columns == MENDELEY_48_FEATURE_COLUMNS:
@@ -192,6 +200,9 @@ class MLModelScanner(BaseScanner):
         if scaler is None or model is None:
             return False
         if MLModelScanner._is_pipeline(model):
+            return False
+        # Schema-tagged models (v2, retrained candidates) carry their own preprocessing.
+        if getattr(model, "feature_schema", None):
             return False
 
         model_feature_count = getattr(model, "n_features_in_", None)

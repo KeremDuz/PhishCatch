@@ -78,7 +78,7 @@ class AnalyzeUrlResponse(BaseModel):
 
 class AllsafeAnalysisResponse(BaseModel):
     analysis: AnalyzeUrlResponse
-    feature_version: Literal["phishcatch-v1"] = "phishcatch-v1"
+    feature_version: Literal["phishcatch-v1", "phishcatch-v2"] = "phishcatch-v1"
     features: dict[str, float] = Field(default_factory=dict)
 
 

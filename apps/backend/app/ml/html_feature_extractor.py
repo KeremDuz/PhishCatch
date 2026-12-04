@@ -394,3 +394,34 @@ def _safe_urlparse(url: str):
         return urlparse(url if str(url).startswith(("http://", "https://")) else f"http://{url}")
     except ValueError:
         return urlparse("http://")
+
+
+# Schema html_content_v2: page content only. URL lexical features belong to the URL
+# model; repeating them here double-counted one piece of evidence in the aggregator,
+# and their raw scheme/"www." values leaked the training label. Two DOM features
+# measured on the raw URL string are removed for the same reason.
+HTML_V2_SCHEMA = "html_content_v2"
+_URL_DERIVED_DOM_FEATURES = {"SubdomainLevelRT", "UrlLengthRT"}
+
+
+def _html_v2_columns() -> list[str]:
+    sample = _extract_dom_features("http://a.example/", "", BeautifulSoup("", "lxml"), "a.example")
+    return [name for name in sample if name not in _URL_DERIVED_DOM_FEATURES]
+
+
+HTML_V2_FEATURE_COLUMNS = _html_v2_columns()
+
+
+def extract_html_v2_features(url: str, raw_html: str, final_url: str | None = None) -> dict[str, float]:
+    page_url = final_url or url
+    raw_html = raw_html or ""
+    soup = BeautifulSoup(raw_html, "lxml")
+    base_host = _safe_urlparse(page_url).netloc.lower()
+    values = _extract_dom_features(page_url, raw_html, soup, base_host)
+    return {name: float(values.get(name, 0.0) or 0.0) for name in HTML_V2_FEATURE_COLUMNS}
+
+
+def extract_html_v2_dataframe(url: str, raw_html: str, final_url: str | None = None) -> pd.DataFrame:
+    return pd.DataFrame(
+        [extract_html_v2_features(url, raw_html, final_url)], columns=HTML_V2_FEATURE_COLUMNS
+    )

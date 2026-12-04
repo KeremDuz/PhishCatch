@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
+import math
+import os
 import shutil
+import stat
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -12,6 +17,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.ml.artifact_paths import (
+    UnsafeArtifactPath,
+    atomic_registry_write,
+    reject_linked_path,
+    validate_training_file,
+    validate_training_outputs,
+)
+from app.core.config import settings
 
 DEFAULT_REGISTRY_PATH = PROJECT_ROOT / "models" / "registry.json"
 DEFAULT_BACKUP_DIR = PROJECT_ROOT / "models" / "backups"
@@ -23,6 +36,11 @@ DEFAULT_ACTIVE_MODELS = {
 
 def main() -> int:
     args = parse_args()
+    validate_training_file(args.registry_path)
+    validate_training_outputs(
+        args.registry_path, args.active_url_model, args.active_url_model.with_suffix(".metadata.json"),
+        args.active_html_model, args.active_html_model.with_suffix(".metadata.json"),
+    )
     registry = read_registry(args.registry_path)
     latest_run = registry.get("latest_run") or {}
     models = latest_run.get("models") or {}
@@ -71,24 +89,24 @@ def main() -> int:
 
     if not args.dry_run:
         args.registry_path.parent.mkdir(parents=True, exist_ok=True)
-        args.registry_path.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+        atomic_registry_write(args.registry_path, json.dumps(registry, indent=2))
 
-    return 0
+    return 1 if any(result["status"] == "rejected" for result in promotions.values()) else 0
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Promote retrained candidate models after metric gates pass.")
     parser.add_argument("--registry-path", type=Path, default=DEFAULT_REGISTRY_PATH)
     parser.add_argument("--model", choices=("url", "html", "both"), default="both")
-    parser.add_argument("--active-url-model", type=Path, default=DEFAULT_ACTIVE_MODELS["url"])
-    parser.add_argument("--active-html-model", type=Path, default=DEFAULT_ACTIVE_MODELS["html"])
+    parser.add_argument("--active-url-model", type=Path, default=Path(settings.ml_model_path) if settings.ml_model_path else DEFAULT_ACTIVE_MODELS["url"])
+    parser.add_argument("--active-html-model", type=Path, default=Path(settings.html_model_path) if settings.html_model_path else DEFAULT_ACTIVE_MODELS["html"])
     parser.add_argument("--backup-dir", type=Path, default=DEFAULT_BACKUP_DIR)
-    parser.add_argument("--min-rows", type=int, default=20)
-    parser.add_argument("--min-precision", type=float, default=0.8)
-    parser.add_argument("--min-recall", type=float, default=0.6)
-    parser.add_argument("--min-f1", type=float, default=0.7)
+    parser.add_argument("--min-rows", type=int, default=500, help="Minimum holdout rows, not total training rows.")
+    parser.add_argument("--min-precision", type=float, default=0.98)
+    parser.add_argument("--min-recall", type=float, default=0.90)
+    parser.add_argument("--min-f1", type=float, default=0.94)
     parser.add_argument("--dry-run", action="store_true", help="Evaluate gates without copying active model files.")
-    parser.add_argument("--force", action="store_true", help="Promote trained candidates even if metric gates fail.")
+    parser.add_argument("--force", action="store_true", help="Deprecated; cannot bypass evaluation gates.")
     parser.add_argument("--no-backup", action="store_true", help="Overwrite active model files without creating backups.")
     return parser.parse_args()
 
@@ -138,7 +156,10 @@ def evaluate_and_promote(
         min_recall=min_recall,
         min_f1=min_f1,
     )
-    if gate_reasons and not force:
+    proof = (model_result.get("validation") or {}).get("evaluation") or {}
+    if proof.get("model_sha256") != hashlib.sha256(candidate_path.read_bytes()).hexdigest():
+        gate_reasons.append("Candidate hash does not match evaluated model")
+    if gate_reasons:
         return {
             "status": "rejected",
             "reason": "; ".join(gate_reasons),
@@ -148,6 +169,18 @@ def evaluate_and_promote(
 
     metadata_path = Path(str(model_result.get("metadata_path") or candidate_path.with_suffix(".metadata.json")))
     active_metadata_path = active_path.with_suffix(".metadata.json")
+    try:
+        # Reject every alias before backups or either active artifact is touched.
+        paths = [candidate_path, active_path, active_metadata_path]
+        if metadata_path.exists():
+            paths.append(metadata_path)
+        for path in paths:
+            reject_linked_path(path.absolute())
+        validate_training_outputs(*paths)
+        if not candidate_path.is_file() or (metadata_path.exists() and not metadata_path.is_file()):
+            raise UnsafeArtifactPath("Promotion inputs must be regular files")
+    except (OSError, UnsafeArtifactPath) as exc:
+        return rejected(str(exc))
     result = {
         "status": "promoted" if not dry_run else "would_promote",
         "promoted_at": datetime.now(timezone.utc).isoformat(),
@@ -187,19 +220,42 @@ def gate_failures(
     min_f1: float,
 ) -> list[str]:
     failures: list[str] = []
-    row_count = int(model_result.get("row_count") or 0)
     validation = model_result.get("validation") or {}
+    proof = validation.get("evaluation") or {}
+    row_count = int(proof.get("test_rows") or 0)
     precision = float(validation.get("precision") or 0.0)
     recall = float(validation.get("recall") or 0.0)
     f1 = float(validation.get("f1") or 0.0)
 
-    if row_count < min_rows:
+    if proof.get("strategy") != "grouped-temporal-v1" or proof.get("verified_labels") is not True or proof.get("refit_on_holdout") is not False:
+        failures.append("Independent grouped temporal holdout required")
+    if any(proof.get(key) != 0 for key in ("domain_overlap", "template_overlap", "feature_overlap")):
+        failures.append("Overlapping or unverified evaluation cohorts")
+    if int(proof.get("test_unique_domains") or 0) < 100:
+        failures.append("Holdout needs at least 100 distinct domain groups")
+    if proof.get("threshold") != 0.5:
+        failures.append("Evaluation threshold must match the 0.5 model decision threshold")
+    for key in ("dataset_sha256", "model_sha256", "test_identity_sha256"):
+        value = proof.get(key)
+        if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            failures.append(f"Missing {key}")
+    counts = validation.get("test_label_counts") or {}
+    if int(counts.get("0", counts.get(0, 0))) < 300 or int(counts.get("1", counts.get(1, 0))) < 100:
+        failures.append("Holdout needs at least 300 clean and 100 phishing samples")
+    fpr = float(validation.get("false_positive_rate", 1))
+    fpr_upper = float(validation.get("false_positive_rate_upper_95", 1))
+    if not all(math.isfinite(value) and 0 <= value <= 1 for value in (precision, recall, f1, fpr, fpr_upper)):
+        failures.append("Invalid evaluation metrics")
+    if fpr > 0.01 or fpr_upper > 0.02:
+        failures.append("False positive rate exceeds 1% or its 95% upper bound exceeds 2%")
+
+    if row_count < max(500, min_rows):
         failures.append(f"row_count {row_count} < min_rows {min_rows}")
-    if precision < min_precision:
+    if precision < max(0.98, min_precision):
         failures.append(f"precision {precision} < min_precision {min_precision}")
-    if recall < min_recall:
+    if recall < max(0.90, min_recall):
         failures.append(f"recall {recall} < min_recall {min_recall}")
-    if f1 < min_f1:
+    if f1 < max(0.94, min_f1):
         failures.append(f"f1 {f1} < min_f1 {min_f1}")
     return failures
 
@@ -214,16 +270,42 @@ def backup_existing(
     if no_backup or not path.exists():
         return None
 
+    reject_linked_path(backup_dir.absolute())
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_path = backup_dir / f"{model_name}_{timestamp}{path.suffix}"
-    shutil.copy2(path, backup_path)
+    copy_atomic(path, backup_path, overwrite=False)
     return backup_path
 
 
-def copy_atomic(source: Path, target: Path) -> None:
-    temporary = target.with_name(f"{target.name}.tmp")
-    shutil.copy2(source, temporary)
-    temporary.replace(target)
+def copy_atomic(source: Path, target: Path, *, overwrite: bool = True) -> None:
+    reject_linked_path(source.absolute())
+    reject_linked_path(target.absolute())
+    validate_training_outputs(source, target)
+    if not source.is_file() or (target.exists() and not target.is_file()):
+        raise UnsafeArtifactPath("Promotion requires regular source and target files")
+    if not overwrite and target.exists():
+        raise UnsafeArtifactPath("Backup already exists; choose a new timestamp")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False) as output:
+            temporary = Path(output.name)
+            with source.open("rb") as input_file:
+                shutil.copyfileobj(input_file, output)
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.chmod(stat.S_IMODE(source.stat().st_mode))
+        reject_linked_path(target.absolute())
+        validate_training_outputs(source, target)
+        if overwrite:
+            temporary.replace(target)
+        else:
+            # Backups are immutable. Atomic link creation fails if another
+            # process has already claimed the destination; never truncate it.
+            os.link(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def rejected(reason: str) -> dict[str, Any]:

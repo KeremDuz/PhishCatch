@@ -97,7 +97,9 @@ def test_only_actual_model_probability_is_returned_not_rule_score():
             ),
         ]
     )
-    assert result.final_verdict == "malicious"
+    # A lexical URL model alone cannot decide phishing; its alert stays unresolved.
+    assert result.final_verdict == "unknown"
+    assert result.signals["url_model_uncorroborated"] is True
     assert result.risk_score != 0.91
     assert result.malicious_probability == 0.91
     assert result.clean_probability == 0.09
@@ -327,3 +329,34 @@ def test_model_probabilities_use_explicit_class_order_and_reject_predictions_onl
     scanner.model = object()
     with pytest.raises(ValueError, match="does not provide probabilities"):
         scanner._predict_confidence([[0]])
+
+
+def test_integration_exports_v2_features_when_v2_url_model_is_deployed(client, monkeypatch):
+    http, _ = client
+    monkeypatch.setattr(
+        settings, "allsafe_integration_key", SecretStr("integration-secret-aaaaaaaaaaaaaaaa")
+    )
+    url_stage = StubScanner(StageResult(scanner="MLModelScanner", verdict="unknown", risk_score=0.4))
+    url_stage.model = type("V2Model", (), {"feature_schema": "url_lexical_v2"})()
+    html_stage = StubScanner(
+        StageResult(
+            scanner="HtmlScraper",
+            verdict="clean",
+            risk_score=0,
+            training_features={"html_features": {"HtmlLength": 30, "UrlLengthRT": 1.0}},
+        )
+    )
+    configure_pipeline(url_stage, html_stage)
+    response = http.post(
+        "/api/v1/integrations/allsafe/analyze",
+        json={"url": "https://garanti-bbva-guvenlik.com/giris"},
+        headers={"X-Integration-Key": "integration-secret-aaaaaaaaaaaaaaaa"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["feature_version"] == "phishcatch-v2"
+    assert data["features"]["url.BrandInDomainLabel"] == 1.0
+    assert data["features"]["html.HtmlLength"] == 30
+    # v1-only columns are never sent under the v2 version.
+    assert "url.NoHttps" not in data["features"]
+    assert "html.UrlLengthRT" not in data["features"]
