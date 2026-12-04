@@ -8,6 +8,7 @@ Official domains are registrable domains; any subdomain of them is official.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # Brand token -> official registrable domains (or public suffixes such as gov.tr).
 TURKISH_BRAND_HOSTS: dict[str, frozenset[str]] = {
@@ -92,6 +93,18 @@ GLOBAL_BRAND_HOSTS: dict[str, frozenset[str]] = {
     "usps": frozenset({"usps.com"}),
     "itau": frozenset({"itau.com.br"}),
     "santander": frozenset({"santander.com", "santander.co.uk", "santander.com.br", "santander.es"}),
+    # Seen in live phishing lists (December 2026): telecom, tax, payment and courier brands.
+    "telstra": frozenset({"telstra.com", "telstra.com.au"}),
+    "irs": frozenset({"irs.gov"}),
+    "klarna": frozenset({"klarna.com"}),
+    "bankid": frozenset({"bankid.com", "bankid.no"}),
+    "robinhood": frozenset({"robinhood.com"}),
+    "aramex": frozenset({"aramex.com"}),
+    "dkb": frozenset({"dkb.de"}),
+    "spotify": frozenset({"spotify.com"}),
+    "comcast": frozenset({"comcast.com", "comcast.net", "xfinity.com"}),
+    "xfinity": frozenset({"xfinity.com", "comcast.com", "comcast.net"}),
+    "verizon": frozenset({"verizon.com"}),
 }
 
 BRAND_HOSTS: dict[str, frozenset[str]] = {**GLOBAL_BRAND_HOSTS, **TURKISH_BRAND_HOSTS}
@@ -101,7 +114,7 @@ BRAND_HOSTS: dict[str, frozenset[str]] = {**GLOBAL_BRAND_HOSTS, **TURKISH_BRAND_
 EXACT_TOKEN_BRANDS = frozenset({
     "ptt", "hgs", "sgk", "qnb", "dhl", "chase", "steam", "apple", "turkiye",
     "garanti", "ziraat", "yurtici", "papara", "vodafone", "amazon", "outlook",
-    "meta", "ups", "ledger", "phantom", "itau",
+    "meta", "ups", "ledger", "phantom", "itau", "irs", "dkb",
 })
 
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
@@ -131,6 +144,7 @@ DISPLAY_NAMES: dict[str, str] = {
     "meta for business": "meta",
     "meta business": "meta",
     "meta verified": "meta",
+    "internal revenue service": "irs",
 }
 # Ordinary words on a page ("2 yil garanti", "Turkiye geneli", "yurtici gonderim").
 AMBIGUOUS_PAGE_WORDS = frozenset({
@@ -142,7 +156,9 @@ _TURKISH_FOLD = str.maketrans({"ı": "i", "İ": "i", "ş": "s", "Ş": "s", "ğ":
 
 
 def fold(value: str) -> str:
-    return value.translate(_TURKISH_FOLD).lower()
+    """Lower-case ASCII view: Turkish letters first, then other accents ("Róbinhood")."""
+    decomposed = unicodedata.normalize("NFKD", value.translate(_TURKISH_FOLD))
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
 
 
 def brands_in_page_text(value: str) -> set[str]:

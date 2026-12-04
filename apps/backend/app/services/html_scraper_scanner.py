@@ -21,6 +21,7 @@ from app.services.browser_renderer import BrowserRenderResult, render_page
 from app.services.html_policy import (
     DomAssessment,
     assess_dom,
+    classify_provider_block,
     dynamic_coverage_reasons,
     external_form_targets,
     resolve_target,
@@ -436,6 +437,12 @@ class HtmlScraperScanner(BaseScanner):
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
             }
             response, final_url, redirect_chain = self._safe_get(url, headers=headers)
+            page = getattr(response, "page", None)
+            if isinstance(page, PageArtifact):
+                block = classify_provider_block(page.status_code, page.body)
+                if block is not None:
+                    response.close()
+                    return self._provider_block_stage(block, final_url, page.status_code)
             try:
                 response.raise_for_status()
             except requests.RequestException:
@@ -630,6 +637,38 @@ class HtmlScraperScanner(BaseScanner):
                 reason="Failed to scrape HTML content",
                 details={"error": "html_scan_failed"},
             )
+
+    def _provider_block_stage(self, block: dict[str, str], final_url: str, status_code: int) -> StageResult:
+        """The host served its provider's block page instead of the site."""
+        details: dict[str, object] = {
+            "provider_block": {**block, "status_code": status_code},
+            "final_url": final_url,
+            "title_brand_claims": [],
+        }
+        if block["kind"] == "provider_phishing_warning":
+            # The provider's own phishing verdict on this site, like a warning list.
+            return StageResult(
+                scanner=self.name,
+                verdict="malicious",
+                status="completed",
+                risk_score=0.95,
+                reason=f"The hosting provider ({block['provider']}) shows its phishing warning for this site",
+                details={
+                    **details,
+                    "rule_threat_score": 0.95,
+                    "threat_score": 0.95,
+                    "rule_context": {"strong_signal": True},
+                },
+            )
+        # A suspended account/domain: taken down, cause unknown (abuse or billing).
+        return StageResult(
+            scanner=self.name,
+            verdict="unknown",
+            status="completed",
+            risk_score=None,
+            reason=f"The hosting provider ({block['provider']}) has suspended this site",
+            details={**details, "requires_review": True},
+        )
 
     def _maybe_render_html(self, final_url: str, raw_html: str, soup: BeautifulSoup) -> BrowserRenderResult:
         if not self.browser_render_enabled:

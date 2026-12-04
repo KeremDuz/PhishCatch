@@ -300,3 +300,38 @@ def assess_dom(
             "strong_signal": sensitive and external > 0 and brand_score >= 0.45,
         },
     )
+
+
+# Interstitials that hosting/CDN providers serve instead of a customer's page. A
+# provider's own phishing warning is the provider's verdict on that site; an
+# account/domain suspension page only says the provider took the site down (abuse
+# or billing), so it may corroborate other evidence but decides nothing alone.
+_PROVIDER_PAGE_LIMIT = 64 * 1024
+_CLOUDFLARE_PHISHING = (
+    "suspected phishing",
+    "this website has been reported for potential phishing",
+)
+_SUSPENSION_MARKERS = (
+    ("bunnycdn", "domain suspended or not configured"),
+    ("linode", "usersuspended"),
+    ("object_storage", "usersuspended"),
+    ("object_storage", "accountsuspended"),
+    ("hosting", "this account has been suspended"),
+    ("hosting", "account suspended"),
+    ("vercel", "deployment_disabled"),
+    ("vercel", "this deployment has been disabled"),
+    ("netlify", "site not available"),
+)
+
+
+def classify_provider_block(status_code: int, body: bytes) -> dict[str, str] | None:
+    """Recognise a provider block page from an error response; None otherwise."""
+    if not 400 <= status_code <= 599 or len(body) > _PROVIDER_PAGE_LIMIT:
+        return None
+    text = " ".join(body.decode("utf-8", errors="ignore").lower().split())
+    if all(marker in text for marker in _CLOUDFLARE_PHISHING) and "cloudflare" in text:
+        return {"kind": "provider_phishing_warning", "provider": "cloudflare"}
+    for provider, marker in _SUSPENSION_MARKERS:
+        if marker in text:
+            return {"kind": "hosting_suspended", "provider": provider}
+    return None
