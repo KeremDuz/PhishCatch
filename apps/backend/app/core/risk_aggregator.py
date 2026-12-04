@@ -39,7 +39,7 @@ class RiskAggregator:
     MALICIOUS_THRESHOLD = 0.6
     UNKNOWN_THRESHOLD = 0.35
     HTML_SIGNAL_THRESHOLD = 0.3
-    POLICY_VERSION = "phishcatch-risk-v6"
+    POLICY_VERSION = "phishcatch-risk-v7"
     # Lexical URL models see only the address string. Long legitimate share IDs
     # (cloud drives, forms) and short lookalike domains fool them in opposite
     # directions, so they may raise an alert but not decide phishing alone.
@@ -56,6 +56,11 @@ class RiskAggregator:
     }
     # The static fetch and a third-party browser render of the same page.
     HTML_SCANNERS = frozenset({"HtmlScraper", "RenderedHtml"})
+    # A deceptive host and the page it serves claim the same brand.
+    BRAND_IDENTITY_CLAIM_SCORE = 0.8
+    # Cloudflare's security resolver filtered the host. Corroborates other
+    # evidence; alone it stays below the malicious threshold.
+    DNS_FILTER_SCORE = 0.45
 
     def aggregate(self, stages: list[StageResult]) -> RiskDecision:
         positive: list[RiskEvidence] = []
@@ -75,6 +80,15 @@ class RiskAggregator:
                 item for item in positive
                 if item.scanner not in self.HTML_SCANNERS or item is strongest
             ]
+        claimed = self._brand_identity_claim(stages)
+        if claimed:
+            positive.append(
+                RiskEvidence(
+                    "BrandIdentityClaim",
+                    self.BRAND_IDENTITY_CLAIM_SCORE,
+                    f"A deceptive host serves a page claiming the same brand: {', '.join(claimed)}",
+                )
+            )
 
         positive_risk = self._noisy_or(evidence.score for evidence in positive)
         negative_offset = self._negative_offset(positive, negative)
@@ -203,6 +217,34 @@ class RiskAggregator:
         )
 
     @staticmethod
+    def _brand_identity_claim(stages: list[StageResult]) -> list[str]:
+        """Brands that both a deceptive hostname and its page title claim.
+
+        roblox.ly serving "username - Roblox" is an impersonation even when the
+        URL model sees a short, ordinary-looking address. A fan site on its own
+        domain (robloxguides.com) does not count: its host is not deceptive.
+        """
+        brand_stage = next(
+            (
+                s for s in stages
+                if s.scanner == "BrandImpersonation"
+                and s.status == "completed"
+                and s.details.get("deceptive_host") is True
+            ),
+            None,
+        )
+        if brand_stage is None:
+            return []
+        host_brands = set(brand_stage.details.get("brands") or [])
+        page_brands = {
+            brand
+            for s in stages
+            if s.scanner in {"HtmlScraper", "RenderedHtml"} and s.status == "completed"
+            for brand in (s.details.get("title_brand_claims") or [])
+        }
+        return sorted(host_brands & page_brands)
+
+    @staticmethod
     def _weak_page_corroboration(stages: list[StageResult]) -> list[str]:
         pages = [
             s for s in stages
@@ -213,6 +255,12 @@ class RiskAggregator:
         reasons = []
         if any(page.details.get("title_brand_claims") for page in pages):
             reasons.append("title_brand_claim")
+        # The host is up but its provider suspended it (abuse or billing).
+        if any(
+            (page.details.get("provider_block") or {}).get("kind") == "hosting_suspended"
+            for page in pages
+        ):
+            reasons.append("provider_suspended")
         # A login or payment form alone is not used: ordinary sites have them too
         # (a legitimate community login page with a 0.96 URL score was flagged).
         return reasons
@@ -222,6 +270,11 @@ class RiskAggregator:
     ) -> tuple[RiskEvidence | None, RiskEvidence | None]:
         reason = stage.reason or f"{stage.scanner} returned {stage.verdict}"
         if stage.status != "completed":
+            return None, None
+
+        if stage.scanner == "CloudflareDnsSecurity":
+            if stage.details.get("requires_review") is True:
+                return RiskEvidence(stage.scanner, self.DNS_FILTER_SCORE, reason), None
             return None, None
 
         if stage.scanner in self.THREAT_INTEL_SCANNERS and stage.verdict == "malicious":

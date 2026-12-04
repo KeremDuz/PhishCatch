@@ -67,18 +67,15 @@ class ScanningPipeline:
                         decided_by="ThreatIntelShortCircuit",
                     )
 
-        # DNS filtering is domain context, not proof of phishing. A filtered
-        # target remains unknown, and no hostile content is fetched for it.
+        # DNS filtering is domain context, not proof of phishing. No hostile content
+        # is fetched for a filtered target, but the URL-only layers (URL model,
+        # brand, registration age, other reputation lookups) still run: the filter
+        # corroborates their alerts, and alone it leaves the verdict unknown.
         for scanner in self.threat_intel_scanners:
             if scanner.name == "CloudflareDnsSecurity":
                 dns = self._scan_with_cache(scanner, url)
                 if dns.status == "completed" and dns.details.get("requires_review") is True:
-                    return self._build_response(
-                        url, original_input,
-                        [dns, StageResult(scanner="TargetContentCoverage", verdict="unknown",
-                                          status="skipped", reason="Content was not fetched after a security DNS filter warning")],
-                        {}, decided_by="DnsSecurityReview",
-                    )
+                    return self._dns_filtered_response(url, original_input, dns)
 
         if self.redirect_resolver is not None:
             resolver_result = self._scan_with_cache(self.redirect_resolver, current_url)
@@ -326,6 +323,33 @@ class ScanningPipeline:
         if "does not include a hostname" in reason:
             return True
         return False
+
+    # Scanners that read only the URL string or registry data, never the target page.
+    URL_ONLY_SCANNERS = frozenset({"MLModelScanner", "BrandImpersonation", "RdapScanner", "WhoisScanner"})
+
+    def _dns_filtered_response(
+        self, url: str, original_input: str | None, dns: StageResult
+    ) -> AnalyzeUrlResponse:
+        stages = [dns]
+        others = [
+            scanner for scanner in self.threat_intel_scanners
+            if scanner.name not in {"CloudflareDnsSecurity", "LocalPhishingFeed"}
+        ]
+        stages.extend(self._scan_with_cache(scanner, url) for scanner in others)
+        stages.extend(
+            self._scan_with_cache(scanner, url)
+            for scanner in self.scanners
+            if scanner.name in self.URL_ONLY_SCANNERS
+        )
+        stages.append(
+            StageResult(
+                scanner="TargetContentCoverage",
+                verdict="unknown",
+                status="skipped",
+                reason="Content was not fetched after a security DNS filter warning",
+            )
+        )
+        return self._build_response(url, original_input, stages, {}, decided_by="DnsSecurityReview")
 
     def _build_response(
         self,
